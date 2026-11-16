@@ -181,9 +181,17 @@ def parse_message(text, cards, bill_days, today, default_person="Pop", split_peo
         persons = [default_person]
     fallback = current_period or f"{today.year}-{today.month:02d}"   # ไม่รู้งวด -> ใช้งวดปัจจุบันที่ตั้งไว้ในแอป
     period = pick_period(period_month, today) if period_month else period_for(d, bill_days.get(card), fallback)
+    if period_month:
+        reason = "ตามที่ระบุ"
+    elif bill_days.get(card):
+        reason = f"ตัดบัตรวันที่ {bill_days[card]}"
+    elif current_period:
+        reason = "ตามงวดปัจจุบัน"
+    else:
+        reason = "ตามเดือนปฏิทิน"
     return dict(amount=amount, item=item, card=card, persons=persons, date=d, period=period,
                 inst_no=inst_no, inst_total=inst_total, period_forced=bool(period_month),
-                bill_known=bool(card and bill_days.get(card))), None
+                bill_known=bool(card and bill_days.get(card)), period_reason=reason), None
 
 
 # ---------------- ฐานข้อมูล ----------------
@@ -226,7 +234,7 @@ def save_expense(cur, chat_id, p):
 
 
 def saved_text(p):
-    lines = [f"✅ บันทึกแล้ว → งวด {plabel(p['period'])}", f"{p['item']}  {money(p['amount'])}"]
+    lines = [f"✅ บันทึกแล้ว → งวด {plabel(p['period'])} ({p['period_reason']})", f"{p['item']}  {money(p['amount'])}"]
     meta = [f"บัตร {p['card']}" if p["card"] else "ไม่ระบุบัตร"]
     if len(p["persons"]) >= 2:
         shares = split_amounts(p["amount"], len(p["persons"]))
@@ -239,11 +247,9 @@ def saved_text(p):
     lines.append(" · ".join(meta))
     if not p["period_forced"]:
         if not p["card"]:
-            lines.append(f"⚠️ ไม่ได้ระบุบัตร จึงนับเป็นงวดปัจจุบัน ({plabel(p['period'])}) "
-                         "(ผิดงวดให้ /undo แล้วพิมพ์ใหม่ใส่ งวด dec)")
+            lines.append("⚠️ ไม่ได้ระบุบัตร (ถ้าผิดงวด ให้ /undo แล้วพิมพ์ใหม่ใส่ งวด dec)")
         elif not p["bill_known"]:
-            lines.append(f"⚠️ บัตร {p['card']} ยังไม่ได้ตั้งวันตัด จึงนับเป็นงวดปัจจุบัน ({plabel(p['period'])}) "
-                         "(ตั้งได้ในแอป แท็บ ⚙️ ตั้งค่า)")
+            lines.append(f"⚠️ บัตร {p['card']} ยังไม่ได้ตั้งวันตัด (ตั้งได้ในแอป แท็บ ⚙️ ตั้งค่า)")
     return "\n".join(lines)
 
 
