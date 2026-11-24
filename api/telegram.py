@@ -38,6 +38,7 @@ HELP = """🧾 พิมพ์ข้อความเพื่อบันท�
 • ค่าห้อง 1500 pa งวด dec
 
 /summary สรุปงวดล่าสุด (หรือ /summary dec ระบุเดือน) พร้อมข้อความแจ้งยอด Tim
+/cards ยอดรวมแยกตามบัตร (หรือ /cards dec ระบุเดือน)
 /undo ยกเลิกรายการที่เพิ่งบันทึก"""
 
 
@@ -259,18 +260,41 @@ def get_current_period(cur):
     return r["value"] if r and re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", r["value"]) else None
 
 
+def resolve_period(cur, month, today, current_period):
+    """งวดที่ใช้สรุป: ระบุเดือน → งวดนั้น, ไม่ระบุ → งวดปัจจุบันที่ตั้งในแอป, ไม่มี → งวดของรายการล่าสุด"""
+    if month:
+        return pick_period(month, today)
+    if current_period:
+        return current_period
+    cur.execute("SELECT period FROM expenses ORDER BY id DESC LIMIT 1")
+    r = cur.fetchone()
+    return r["period"] if r else None
+
+
+def cards_text(cur, month=None, today=None, current_period=None):
+    """ยอดรวมแยกตามบัตรของงวด (นับเฉพาะแถวที่ระบุบัตร = ยอดที่ธนาคารเรียกเก็บ)"""
+    period = resolve_period(cur, month, today, current_period)
+    if not period:
+        return "ยังไม่มีข้อมูล"
+    cur.execute("SELECT e.type AS card, SUM(e.amount)::float AS total, COUNT(*) AS n, MAX(t.bill_day) AS bill_day "
+                "FROM expenses e LEFT JOIN expense_types t ON t.name = e.type "
+                "WHERE e.period=%s AND e.type NOT IN ('','-') GROUP BY e.type ORDER BY total DESC", (period,))
+    rows = cur.fetchall()
+    if not rows:
+        return f"งวด {plabel(period)} ยังไม่มีรายการบัตร"
+    out = [f"💳 ยอดตามบัตร · งวด {plabel(period)}"]
+    for r in rows:
+        cut = f" · ตัด {r['bill_day']}" if r.get("bill_day") else ""
+        out.append(f"{h(r['card'])}{cut}: {money(r['total'])} ({r['n']} รายการ)")
+    out.append(f"\nรวมทุกบัตร {money(sum(r['total'] for r in rows))}")
+    return "\n".join(out)
+
+
 def summary_text(cur, owner, partner, title, month=None, today=None, current_period=None):
     """สรุปงวด + ข้อความแจ้งยอดค้างของ partner (HTML: แตะ <code> เพื่อคัดลอกใน Telegram)"""
-    if month:
-        period = pick_period(month, today)
-    elif current_period:
-        period = current_period
-    else:
-        cur.execute("SELECT period FROM expenses ORDER BY id DESC LIMIT 1")
-        r = cur.fetchone()
-        if not r:
-            return "ยังไม่มีข้อมูล"
-        period = r["period"]
+    period = resolve_period(cur, month, today, current_period)
+    if not period:
+        return "ยังไม่มีข้อมูล"
     cur.execute("SELECT COALESCE(SUM(amount) FILTER (WHERE name=%s),0)::float AS pop, "
                 "COALESCE(SUM(amount) FILTER (WHERE name=%s),0)::float AS partner, "
                 "COALESCE(SUM(amount) FILTER (WHERE type NOT IN ('','-')),0)::float AS card, "
@@ -359,6 +383,12 @@ def handle_update(upd, cur, today=None):
             partner = os.environ.get("PARTNER_NAME", "Tim")
             title = os.environ.get("PARTNER_TITLE", "คุณไชยพร")
             return say(summary_text(cur, owner, partner, title, month, today, get_current_period(cur)), parse_mode="HTML")
+        if cmd == "/cards":
+            parts = text.split()
+            month = month_of(parts[1]) if len(parts) > 1 else None
+            if len(parts) > 1 and not month:
+                return say("ใช้แบบ /cards หรือ /cards dec (ระบุเดือน)")
+            return say(cards_text(cur, month, today, get_current_period(cur)), parse_mode="HTML")
         if cmd == "/undo":
             key = f"tg_last_{chat_id}"
             cur.execute("SELECT value FROM settings WHERE key=%s", (key,))
