@@ -3,6 +3,8 @@
 Environment variables:
   DATABASE_URL, TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, TELEGRAM_ALLOWED_IDS
   (ไม่บังคับ) DEFAULT_PERSON=Pop  SPLIT_PEOPLE=Pop,Tim  PARTNER_NAME=Tim  PARTNER_TITLE=คุณไชยพร
+  (วางข้อความแจ้งเตือนบัตร UOB) CARD_LAST4="1234=UOB World,5678=UOB ONE"  (เลขท้าย 4 หลัก=ชื่อบัตรในแอป)
+  (ไม่บังคับ) MERCHANT_ALIAS="WWW.GRAB.COM=Grab,7-ELEVEN=เซเว่น"  (ชื่อร้านจากแจ้งเตือน=ชื่อรายการที่อยากให้ขึ้น)
 """
 import hmac
 import json
@@ -36,6 +38,9 @@ HELP = """🧾 พิมพ์ข้อความเพื่อบันท�
 • birken 1792 scb tim ผ่อน 1/4
 • กาแฟ 54 uob one เมื่อวาน  (หรือ 25/10)
 • ค่าห้อง 1500 pa งวด dec
+
+🔔 วางข้อความแจ้งเตือนบัตร UOB (ที่ขึ้นต้น "มีการใช้บัตร UOB-xxxx ...") ได้เลย บอทบันทึกให้อัตโนมัติ
+(วางได้หลายข้อความในครั้งเดียว)
 
 /summary สรุปงวดล่าสุด (หรือ /summary dec ระบุเดือน) พร้อมข้อความแจ้งยอด Tim
 /cards ยอดรวมแยกตามบัตร (หรือ /cards dec ระบุเดือน)
@@ -323,6 +328,98 @@ def undo_ids(cur, ids):
     return len(cur.fetchall())
 
 
+# ---------------- แจ้งเตือนบัตร UOB (คัดลอกมาวาง) ----------------
+NOTE_RE = re.compile(r"มีการใช้บัตร\s*UOB\s*[-–]?\s*(\d{4})\s*@?\s*(.+?)\s+(\d[\d,]*(?:\.\d+)?)\s*THB\s*"
+                     r"วันที่\s*(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?", re.S)
+
+
+def looks_like_uob(text):
+    return bool(re.search(r"มีการใช้บัตร|You have spent", text) and re.search(r"UOB\s*[-–]?\s*\d{4}", text, re.I))
+
+
+def _env_map(name, key_digits=False):
+    out = {}
+    for part in re.split(r"[,\n;]", os.environ.get(name, "")):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k and v and (not key_digits or re.fullmatch(r"\d{4}", k)):
+                out[k] = v
+    return out
+
+
+def merchant_item(raw):
+    """ชื่อร้านจากแจ้งเตือน -> ชื่อรายการ (ตาราง MERCHANT_ALIAS ก่อน ไม่งั้นตัด www./.com แล้วจัดตัวพิมพ์)"""
+    raw = re.sub(r"\s+", " ", raw).strip(" @")
+    for k, v in _env_map("MERCHANT_ALIAS").items():
+        if norm(k) == norm(raw):
+            return v
+    name = re.sub(r"^www\.", "", raw, flags=re.I)
+    name = re.sub(r"\.(com|co\.th|net|th)$", "", name, flags=re.I)
+    return name.title() if re.fullmatch(r"[A-Z0-9 .&'\-]+", name) else name
+
+
+def parse_uob_notifications(text, cards, bill_days, today, default_person="Pop", current_period=None):
+    """คืน list ของ (dict, None) หรือ (None, ข้อความ error) หนึ่งรายการต่อหนึ่งแจ้งเตือนที่พบ"""
+    last4 = _env_map("CARD_LAST4", key_digits=True)
+    card_map = {norm(c): c for c in cards}
+    results = []
+    for m in NOTE_RE.finditer(text):
+        l4, raw, amt = m[1], m[2], float(m[3].replace(",", ""))
+        name = last4.get(l4)
+        if not name:
+            results.append((None, f"ไม่รู้จักบัตรเลขท้าย {l4} (ตั้งใน Vercel → CARD_LAST4 เช่น {l4}=UOB World)"))
+            continue
+        card = card_map.get(norm(name))
+        if not card:
+            results.append((None, f"บัตร “{name}” (เลขท้าย {l4}) ไม่มีในรายการบัตรของแอป"))
+            continue
+        yy = int(m[6]) if m[6] else today.year
+        yy = yy + 2000 if yy < 100 else (yy - 543 if yy > 2400 else yy)
+        try:
+            d = date(yy, int(m[5]), int(m[4]))
+        except ValueError:
+            results.append((None, f"วันที่ไม่ถูกต้อง: {m[4]}/{m[5]}"))
+            continue
+        if not m[6] and d > today + timedelta(days=31):
+            d = date(yy - 1, d.month, d.day)
+        if amt <= 0:
+            results.append((None, "จำนวนเงินต้องมากกว่า 0"))
+            continue
+        item = merchant_item(raw)
+        bd = bill_days.get(card)
+        fallback = current_period or f"{today.year}-{today.month:02d}"
+        reason = f"ตัดบัตรวันที่ {bd}" if bd else ("ตามงวดปัจจุบัน" if current_period else "ตามเดือนปฏิทิน")
+        results.append((dict(amount=amt, item=item, card=card, persons=[default_person], date=d,
+                             period=period_for(d, bd, fallback), inst_no=None, inst_total=None,
+                             period_forced=False, bill_known=bool(bd), period_reason=reason), None))
+    if not results:
+        results.append((None, "อ่านข้อความแจ้งเตือนไม่ออก (รองรับรูปแบบ “มีการใช้บัตร UOB-xxxx @ร้าน 0.00 THB วันที่ dd/mm”)"))
+    return results
+
+
+def handle_notifications(cur, chat_id, text, cards, bill_days, today, owner, current_period):
+    results = parse_uob_notifications(text, cards, bill_days, today, owner, current_period)
+    lines, all_ids = [], []
+    for p, err in results:
+        if err:
+            lines.append(f"❓ {err}")
+            continue
+        cur.execute("SELECT 1 FROM expenses WHERE date=%s AND type=%s AND amount=%s AND item=%s LIMIT 1",
+                    (p["date"], p["card"], p["amount"], p["item"]))
+        if cur.fetchone():
+            lines.append(f"⚠️ ข้าม: มี {p['item']} {money(p['amount'])} ({p['card']}, {p['date'].day} "
+                         f"{TH_M[p['date'].month - 1]}) อยู่แล้ว — ถ้าเป็นรายการซ้ำจริง พิมพ์บันทึกเองได้")
+            continue
+        ids = save_expense(cur, chat_id, p)
+        all_ids += ids
+        lines.append(saved_text(p))
+    if all_ids:                                          # ให้ /undo ย้อนทุกรายการจากข้อความนี้
+        cur.execute("INSERT INTO settings (key,value) VALUES (%s,%s) "
+                    "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value", (f"tg_last_{chat_id}", json.dumps(all_ids)))
+    return "\n\n".join(lines), all_ids
+
+
 # ---------------- ประมวลผล update ----------------
 def allowed_ids():
     return {int(x) for x in re.findall(r"\d+", os.environ.get("TELEGRAM_ALLOWED_IDS", ""))}
@@ -404,6 +501,10 @@ def handle_update(upd, cur, today=None):
     ref = cur.fetchall()
     cards = [r["name"] for r in ref if r["name"]]
     bill_days = {r["name"]: r["bill_day"] for r in ref if r["bill_day"]}
+    if looks_like_uob(text):
+        out, ids = handle_notifications(cur, chat_id, text, cards, bill_days, today, owner, get_current_period(cur))
+        markup = {"inline_keyboard": [[{"text": "↩️ ยกเลิกรายการนี้", "callback_data": "u:" + ",".join(map(str, ids))}]]} if ids else None
+        return say("🔔 จากแจ้งเตือน UOB\n" + out, markup)
     split_people = [x.strip() for x in os.environ.get("SPLIT_PEOPLE", "Pop,Tim").split(",") if x.strip()]
     p, err = parse_message(text, cards, bill_days, today, owner, split_people, get_current_period(cur))
     if err:
