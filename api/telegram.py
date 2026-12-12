@@ -40,7 +40,7 @@ HELP = """🧾 พิมพ์ข้อความเพื่อบันท�
 • ค่าห้อง 1500 pa งวด dec
 
 🔔 วางข้อความแจ้งเตือนบัตร UOB (ที่ขึ้นต้น "มีการใช้บัตร UOB-xxxx ...") ได้เลย บอทบันทึกให้อัตโนมัติ
-(วางได้หลายข้อความในครั้งเดียว)
+(วางได้หลายข้อความในครั้งเดียว · ต่อท้ายว่า "งวด jan" เพื่อบังคับงวด)
 
 /summary สรุปงวดล่าสุด (หรือ /summary dec ระบุเดือน) พร้อมข้อความแจ้งยอด Tim
 /cards ยอดรวมแยกตามบัตร (หรือ /cards dec ระบุเดือน)
@@ -364,6 +364,8 @@ def parse_uob_notifications(text, cards, bill_days, today, default_person="Pop",
     last4 = _env_map("CARD_LAST4", key_digits=True)
     card_map = {norm(c): c for c in cards}
     results = []
+    fm = re.search(r"งวด\s*(\S+)", text)                 # ต่อท้ายข้อความว่า "งวด jan" เพื่อบังคับงวด
+    forced = month_of(fm[1]) if fm else None
     for m in NOTE_RE.finditer(text):
         l4, raw, amt = m[1], m[2], float(m[3].replace(",", ""))
         name = last4.get(l4)
@@ -390,9 +392,13 @@ def parse_uob_notifications(text, cards, bill_days, today, default_person="Pop",
         bd = bill_days.get(card)
         fallback = current_period or f"{today.year}-{today.month:02d}"
         reason = f"ตัดบัตรวันที่ {bd}" if bd else ("ตามงวดปัจจุบัน" if current_period else "ตามเดือนปฏิทิน")
+        if forced:
+            period, reason = pick_period(forced, today), "ตามที่ระบุ"
+        else:
+            period = period_for(d, bd, fallback)
         results.append((dict(amount=amt, item=item, card=card, persons=[default_person], date=d,
-                             period=period_for(d, bd, fallback), inst_no=None, inst_total=None,
-                             period_forced=False, bill_known=bool(bd), period_reason=reason), None))
+                             period=period, inst_no=None, inst_total=None,
+                             period_forced=bool(forced), bill_known=bool(bd), period_reason=reason), None))
     if not results:
         results.append((None, "อ่านข้อความแจ้งเตือนไม่ออก (รองรับรูปแบบ “มีการใช้บัตร UOB-xxxx @ร้าน 0.00 THB วันที่ dd/mm”)"))
     return results
