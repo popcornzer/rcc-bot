@@ -40,7 +40,7 @@ HELP = """🧾 พิมพ์ข้อความเพื่อบันท�
 • ค่าห้อง 1500 pa งวด dec
 
 🔔 วางข้อความแจ้งเตือนบัตร UOB (ที่ขึ้นต้น "มีการใช้บัตร UOB-xxxx ...") ได้เลย บอทบันทึกให้อัตโนมัติ
-(วางได้หลายข้อความในครั้งเดียว · ต่อท้ายว่า "งวด jan" เพื่อบังคับงวด)
+(วางได้หลายข้อความในครั้งเดียว · ต่อท้ายว่า "งวด jan" บังคับงวด · "แบ่ง" แบ่งจ่าย · "tim" เปลี่ยนผู้จ่าย)
 
 /summary สรุปงวดล่าสุด (หรือ /summary dec ระบุเดือน) พร้อมข้อความแจ้งยอด Tim
 /cards ยอดรวมแยกตามบัตร (หรือ /cards dec ระบุเดือน)
@@ -359,13 +359,29 @@ def merchant_item(raw):
     return name.title() if re.fullmatch(r"[A-Z0-9 .&'\-]+", name) else name
 
 
-def parse_uob_notifications(text, cards, bill_days, today, default_person="Pop", current_period=None):
+def parse_uob_notifications(text, cards, bill_days, today, default_person="Pop", current_period=None,
+                            split_people=("Pop", "Tim")):
     """คืน list ของ (dict, None) หรือ (None, ข้อความ error) หนึ่งรายการต่อหนึ่งแจ้งเตือนที่พบ"""
     last4 = _env_map("CARD_LAST4", key_digits=True)
     card_map = {norm(c): c for c in cards}
     results = []
     fm = re.search(r"งวด\s*(\S+)", text)                 # ต่อท้ายข้อความว่า "งวด jan" เพื่อบังคับงวด
     forced = month_of(fm[1]) if fm else None
+    split, persons = False, []                           # ต่อท้ายว่า "แบ่ง" หรือชื่อคน เช่น "pop tim" / "tim"
+    person_map = {norm(x): x for x in NAMES}
+    for t in NOTE_RE.sub(" ", text).split():
+        if t.lower() in ("แบ่ง", "หาร", "split"):
+            split = True
+            continue
+        parts = re.split(r"[+/,&]", t)
+        if all(q and norm(q) in person_map for q in parts):
+            for q in parts:
+                if person_map[norm(q)] not in persons:
+                    persons.append(person_map[norm(q)])
+    if split and len(persons) < 2:
+        persons = list(split_people)
+    if not persons:
+        persons = [default_person]
     for m in NOTE_RE.finditer(text):
         l4, raw, amt = m[1], m[2], float(m[3].replace(",", ""))
         name = last4.get(l4)
@@ -396,7 +412,7 @@ def parse_uob_notifications(text, cards, bill_days, today, default_person="Pop",
             period, reason = pick_period(forced, today), "ตามที่ระบุ"
         else:
             period = period_for(d, bd, fallback)
-        results.append((dict(amount=amt, item=item, card=card, persons=[default_person], date=d,
+        results.append((dict(amount=amt, item=item, card=card, persons=list(persons), date=d,
                              period=period, inst_no=None, inst_total=None,
                              period_forced=bool(forced), bill_known=bool(bd), period_reason=reason), None))
     if not results:
@@ -405,7 +421,8 @@ def parse_uob_notifications(text, cards, bill_days, today, default_person="Pop",
 
 
 def handle_notifications(cur, chat_id, text, cards, bill_days, today, owner, current_period):
-    results = parse_uob_notifications(text, cards, bill_days, today, owner, current_period)
+    split_people = [x.strip() for x in os.environ.get("SPLIT_PEOPLE", "Pop,Tim").split(",") if x.strip()]
+    results = parse_uob_notifications(text, cards, bill_days, today, owner, current_period, split_people)
     lines, all_ids = [], []
     for p, err in results:
         if err:
