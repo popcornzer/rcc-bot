@@ -44,7 +44,8 @@ HELP = """🧾 พิมพ์ข้อความเพื่อบันท�
 
 /summary สรุปงวดล่าสุด (หรือ /summary dec ระบุเดือน) พร้อมข้อความแจ้งยอด Tim
 /cards ยอดรวมแยกตามบัตร (หรือ /cards dec ระบุเดือน)
-/undo ยกเลิกรายการที่เพิ่งบันทึก"""
+/last ดู 10 รายการล่าสุด และเลือกลบได้
+/undo ยกเลิกรายการที่เพิ่งบันทึก (กู้คืนได้ในเว็บ ตั้งค่า → ถังขยะ)"""
 
 
 # ---------------- ตัวช่วยคำนวณ ----------------
@@ -74,6 +75,55 @@ def period_for(d, bill_day, fallback):
 def split_amounts(amount, n):
     base = round(amount / n, 2)
     return [base] * (n - 1) + [round(amount - base * (n - 1), 2)]
+
+
+def pair_bills(rows):
+    """จับคู่แถวแบ่งรายคนกับแถวยอดบัตรของบิลเดียวกัน -> {id แถวแบ่ง: id แถวยอดบัตร} (สำเนาจาก carry.py ของเว็บ)"""
+    blank = lambda v: (v or "").strip() in ("", "-")
+    pairs, room, prev, heads, taken = {}, 0.0, None, [], False      # heads = [(key, id)]
+    for r in sorted(rows, key=lambda x: x["id"]):
+        amt = float(r["amount"])
+        card, person = not blank(r["type"]), not blank(r["name"])
+        key = (r["item"], str(r["date"]))
+        near = prev is not None and (r["id"] == prev + 1 or key in [k for k, _ in heads])
+        if card and not person:
+            if not (near and heads and not taken):
+                room, heads = 0.0, []
+            room, taken, prev = room + amt, False, r["id"]
+            heads.append((key, r["id"]))
+        elif person and not card and near and amt <= room + 1:
+            same = [i for k, i in heads if k == key]
+            pairs[r["id"]] = (same or [heads[-1][1]])[-1]
+            room, taken, prev = room - amt, True, r["id"]
+        else:
+            room, prev, heads = 0.0, None, []
+    return pairs
+
+
+def pack_ids(ids):
+    """[5,6,7,9] -> '5-7,9' ย่อ id ที่ติดกัน เพราะ callback_data ของ Telegram ยาวได้ไม่เกิน 64 ไบต์"""
+    runs = []
+    for i in sorted(set(ids)):
+        if runs and i == runs[-1][1] + 1:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    return ",".join(str(x) if x == y else f"{x}-{y}" for x, y in runs)
+
+
+def unpack_ids(s):
+    """'5-7,9' -> [5,6,7,9] (อ่านปุ่มรุ่นเก่าที่เป็น '5,6,7' ได้ด้วย)"""
+    out = []
+    for m in re.finditer(r"(\d+)(?:-(\d+))?", s):
+        x, y = int(m[1]), int(m[2] or m[1])
+        out += range(x, min(y, x + 500) + 1)
+    return out
+
+
+def button(text, action, ids):
+    """ปุ่มที่พก id ไปด้วย หรือ None ถ้ายาวเกินที่ Telegram รับ"""
+    data = f"{action}:{pack_ids(ids)}"
+    return {"text": text, "callback_data": data} if len(data) <= 64 else None
 
 
 def month_of(tok):
@@ -212,6 +262,8 @@ def init_db(cur):
                 "created_at TIMESTAMPTZ DEFAULT now())")
     cur.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
     cur.execute("CREATE TABLE IF NOT EXISTS period_salary (period TEXT PRIMARY KEY, salary NUMERIC NOT NULL)")
+    cur.execute("CREATE TABLE IF NOT EXISTS trash (id SERIAL PRIMARY KEY, src TEXT NOT NULL, data JSONB NOT NULL, "
+                "deleted_at TIMESTAMPTZ NOT NULL DEFAULT now())")          # ตารางเดียวกับเว็บ
     cur.execute("ALTER TABLE expense_types ADD COLUMN IF NOT EXISTS bill_day INT")
     _ready = True
 
@@ -257,6 +309,33 @@ def saved_text(p):
         elif not p["bill_known"]:
             lines.append(f"⚠️ บัตร {p['card']} ยังไม่ได้ตั้งวันตัด (ตั้งได้ในแอป แท็บ ⚙️ ตั้งค่า)")
     return "\n".join(lines)
+
+
+def get_balance(cur, owner, period):
+    """(เงินเดือนคงเหลือ, ฐาน) ของงวด หรือ None ถ้ายังไม่เคยตั้งฐาน (สูตรเดียวกับเว็บและ balance.py)"""
+    cur.execute("SELECT salary::float AS s FROM period_salary WHERE period<=%s ORDER BY period DESC LIMIT 1", (period,))
+    sal = cur.fetchone()
+    if not sal:
+        return None
+    cur.execute("SELECT COALESCE(SUM(amount),0)::float AS pop FROM expenses WHERE period=%s AND name=%s", (period, owner))
+    return round(sal["s"] - cur.fetchone()["pop"], 2), sal["s"]
+
+
+def balance_text(cur, owner, periods):
+    """บรรทัดเงินคงเหลือท้ายข้อความบันทึก: เตือนเมื่อเหลือน้อยกว่า 20% หรือใช้เกิน (เกณฑ์เดียวกับน้องออมในเว็บ)"""
+    out = []
+    for p in sorted(set(periods)):
+        b = get_balance(cur, owner, p)
+        if not b:
+            continue
+        left, base = b
+        if left < 0:
+            pct = f" ({-left / base * 100:,.0f}%)" if base > 0 else ""
+            out.append(f"🚨 งวด {plabel(p)} ใช้เกินเงินเดือน {money(-left)}{pct}")
+        elif base > 0:
+            low = left / base < 0.2
+            out.append(f"{'⚠️ ใกล้หมดแล้ว' if low else '🌱'} งวด {plabel(p)} เหลือ {money(left)} ({left / base * 100:.0f}%)")
+    return "\n".join(out)
 
 
 def get_current_period(cur):
@@ -324,8 +403,69 @@ def summary_text(cur, owner, partner, title, month=None, today=None, current_per
 
 
 def undo_ids(cur, ids):
-    cur.execute("DELETE FROM expenses WHERE id = ANY(%s) RETURNING id", (list(ids),))
+    """ย้ายไปตาราง trash ในคำสั่งเดียว (กู้คืนได้ในเว็บ) คืนจำนวนแถวที่ลบจริง"""
+    cur.execute("WITH d AS (DELETE FROM expenses WHERE id = ANY(%s) RETURNING *) "
+                "INSERT INTO trash (src, data) SELECT 'expenses', to_jsonb(d) FROM d ORDER BY d.id RETURNING id", (list(ids),))
     return len(cur.fetchall())
+
+
+# ---------------- /last: ดูและลบรายการล่าสุด ----------------
+LAST_N = 10
+
+
+def recent_bills(cur):
+    """บิลที่บันทึกล่าสุด ใหม่สุดก่อน แต่ละบิลคือ list ของแถว (แถวยอดบัตรก่อน ตามด้วยแถวรายคน)"""
+    cur.execute("SELECT id, period, date, item, type, name, amount::float AS amount, inst_no, inst_total "
+                "FROM expenses ORDER BY id DESC LIMIT %s", (LAST_N * 12,))
+    rows = cur.fetchall()
+    pairs = {}
+    for p in {r["period"] for r in rows}:                # จับคู่ภายในงวดเดียวกันเหมือนเว็บ
+        pairs.update(pair_bills([r for r in rows if r["period"] == p]))
+    bills = {r["id"]: [r] for r in rows if r["id"] not in pairs}
+    for r in sorted(rows, key=lambda x: x["id"]):
+        if r["id"] in pairs:
+            bills[pairs[r["id"]]].append(r)
+    return [bills[i] for i in sorted(bills, reverse=True)][:LAST_N]
+
+
+def bill_text(rows):
+    r = rows[0]
+    names = [x["name"] for x in rows if (x["name"] or "").strip() not in ("", "-")]
+    meta = [r["type"] if (r["type"] or "").strip() not in ("", "-") else "",
+            ("แบ่ง " if len(rows) > 1 else "") + ", ".join(dict.fromkeys(names)) if names else "",
+            f"ผ่อน {r['inst_no']}" + (f"/{r['inst_total']}" if r["inst_total"] else "") if r["inst_no"] else "",
+            f"{r['date'].day} {TH_M[r['date'].month - 1]}" if r["date"] else "", f"งวด {plabel(r['period'])}"]
+    item = r["item"] if len(r["item"]) <= 60 else r["item"][:59] + "…"
+    return f"{item}  {money(r['amount'])}\n    " + " · ".join(m for m in meta if m)
+
+
+def last_view(cur, note=""):
+    """(ข้อความ, ปุ่ม) ของ /last"""
+    bills = recent_bills(cur)
+    head = f"{note}\n\n" if note else ""
+    if not bills:
+        return head + "ยังไม่มีรายการ", {"inline_keyboard": []}
+    text = head + f"🕘 {len(bills)} รายการที่บันทึกล่าสุด\n\n" + "\n".join(
+        f"{n}. {bill_text(b)}" for n, b in enumerate(bills, 1)) + "\n\nกดเลขเพื่อลบ"
+    btns = [b for b in (button(f"🗑 {n}", "d", [r["id"] for r in b]) for n, b in enumerate(bills, 1)) if b]
+    return text, {"inline_keyboard": [btns[i:i + 5] for i in range(0, len(btns), 5)]}
+
+
+def last_callback(cur, action, ids):
+    """d = ถามยืนยัน, x = ลบ, l = กลับไปรายการ"""
+    if action == "d":
+        cur.execute("SELECT id, period, date, item, type, name, amount::float AS amount, inst_no, inst_total "
+                    "FROM expenses WHERE id = ANY(%s) ORDER BY id", (ids,))
+        rows = cur.fetchall()
+        if not rows:
+            return last_view(cur, "รายการนั้นถูกลบไปแล้ว")
+        return (f"ลบรายการนี้ไหม?\n\n{bill_text(rows)}\n\nกู้คืนได้ในเว็บ ตั้งค่า → ถังขยะ",
+                {"inline_keyboard": [[button("🗑 ลบ", "x", [r["id"] for r in rows]),
+                                      {"text": "กลับ", "callback_data": "l:"}]]})
+    if action == "x":
+        n = undo_ids(cur, ids)
+        return last_view(cur, f"ย้ายไปถังขยะแล้ว ({n} แถว)" if n else "รายการนั้นถูกลบไปแล้ว")
+    return last_view(cur)
 
 
 # ---------------- แจ้งเตือนบัตร UOB (คัดลอกมาวาง) ----------------
@@ -440,12 +580,28 @@ def handle_notifications(cur, chat_id, text, cards, bill_days, today, owner, cur
     if all_ids:                                          # ให้ /undo ย้อนทุกรายการจากข้อความนี้
         cur.execute("INSERT INTO settings (key,value) VALUES (%s,%s) "
                     "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value", (f"tg_last_{chat_id}", json.dumps(all_ids)))
-    return "\n\n".join(lines), all_ids
+    bal = balance_text(cur, owner, [p["period"] for p, err in results if p]) if all_ids else ""
+    return "\n\n".join(lines + ([bal] if bal else [])), all_ids
 
 
 # ---------------- ประมวลผล update ----------------
 def allowed_ids():
     return {int(x) for x in re.findall(r"\d+", os.environ.get("TELEGRAM_ALLOWED_IDS", ""))}
+
+
+def undo_markup(ids):
+    b = button("↩️ ยกเลิกรายการนี้", "u", ids) if ids else None      # ยาวเกิน -> ไม่มีปุ่ม ใช้ /undo แทน
+    return {"inline_keyboard": [[b]]} if b else None
+
+
+def chunks(text, limit=4000):
+    """แบ่งข้อความยาวตามย่อหน้า (Telegram รับได้ 4096 ตัวอักษรต่อข้อความ)"""
+    out = [""]
+    for part in text.split("\n\n"):
+        if out[-1] and len(out[-1]) + len(part) + 2 > limit:
+            out.append("")
+        out[-1] += ("\n\n" if out[-1] else "") + part[:limit]
+    return out
 
 
 def handle_update(upd, cur, today=None):
@@ -462,14 +618,21 @@ def handle_update(upd, cur, today=None):
     if cb:
         if cb["from"]["id"] not in allowed:
             return [("answerCallbackQuery", {"callback_query_id": cb["id"], "text": "ไม่มีสิทธิ์"})]
-        if str(cb.get("data", "")).startswith("u:"):
-            ids = [int(x) for x in re.findall(r"\d+", cb["data"])]
-            n = undo_ids(cur, ids)
+        action, _, arg = str(cb.get("data", "")).partition(":")
+        if action in ("u", "d", "x", "l"):
+            ids, markup = unpack_ids(arg), None
+            if action == "u":
+                n = undo_ids(cur, ids)
+                text = f"↩️ ยกเลิกแล้ว ({n} แถว) กู้คืนได้ในเว็บ ตั้งค่า → ถังขยะ" if n else "รายการนี้ถูกลบไปแล้ว"
+            else:
+                text, markup = last_callback(cur, action, ids)
             msg = cb.get("message") or {}
-            acts = [("answerCallbackQuery", {"callback_query_id": cb["id"], "text": "ยกเลิกแล้ว"})]
+            acts = [("answerCallbackQuery", {"callback_query_id": cb["id"]})]
             if msg:
-                acts.append(("editMessageText", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"],
-                                                 "text": f"↩️ ยกเลิกรายการแล้ว ({n} แถว)"}))
+                payload = {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"], "text": text}
+                if markup:
+                    payload["reply_markup"] = markup
+                acts.append(("editMessageText", payload))
             return acts
         return [("answerCallbackQuery", {"callback_query_id": cb["id"]})]
 
@@ -509,6 +672,8 @@ def handle_update(upd, cur, today=None):
             if len(parts) > 1 and not month:
                 return say("ใช้แบบ /cards หรือ /cards dec (ระบุเดือน)")
             return say(cards_text(cur, month, today, get_current_period(cur)), parse_mode="HTML")
+        if cmd == "/last":
+            return say(*last_view(cur))
         if cmd == "/undo":
             key = f"tg_last_{chat_id}"
             cur.execute("SELECT value FROM settings WHERE key=%s", (key,))
@@ -517,7 +682,8 @@ def handle_update(upd, cur, today=None):
                 return say("ไม่มีรายการให้ยกเลิก")
             n = undo_ids(cur, json.loads(r["value"]))
             cur.execute("DELETE FROM settings WHERE key=%s", (key,))
-            return say(f"↩️ ยกเลิกรายการล่าสุดแล้ว ({n} แถว)")
+            return say(f"↩️ ยกเลิกรายการล่าสุดแล้ว ({n} แถว) กู้คืนได้ในเว็บ ตั้งค่า → ถังขยะ" if n
+                       else "รายการล่าสุดถูกลบไปแล้ว ดูรายการอื่นได้ที่ /last")
         return say("ไม่รู้จักคำสั่งนี้ ลอง /help")
 
     cur.execute("SELECT name, bill_day FROM expense_types ORDER BY id")
@@ -526,15 +692,15 @@ def handle_update(upd, cur, today=None):
     bill_days = {r["name"]: r["bill_day"] for r in ref if r["bill_day"]}
     if looks_like_uob(text):
         out, ids = handle_notifications(cur, chat_id, text, cards, bill_days, today, owner, get_current_period(cur))
-        markup = {"inline_keyboard": [[{"text": "↩️ ยกเลิกรายการนี้", "callback_data": "u:" + ",".join(map(str, ids))}]]} if ids else None
-        return say("🔔 จากแจ้งเตือน UOB\n" + out, markup)
+        parts = chunks("🔔 จากแจ้งเตือน UOB\n" + out)
+        return [a for t in parts[:-1] for a in say(t)] + say(parts[-1], undo_markup(ids))
     split_people = [x.strip() for x in os.environ.get("SPLIT_PEOPLE", "Pop,Tim").split(",") if x.strip()]
     p, err = parse_message(text, cards, bill_days, today, owner, split_people, get_current_period(cur))
     if err:
         return say(f"❓ {err}\n\nตัวอย่าง: tops 450 kfc pop\nพิมพ์ /help ดูวิธีใช้ทั้งหมด")
     ids = save_expense(cur, chat_id, p)
-    return say(saved_text(p), {"inline_keyboard": [[{"text": "↩️ ยกเลิกรายการนี้",
-                                                      "callback_data": "u:" + ",".join(map(str, ids))}]]})
+    bal = balance_text(cur, owner, [p["period"]])
+    return say(saved_text(p) + (f"\n{bal}" if bal else ""), undo_markup(ids))
 
 
 # ---------------- Vercel handler ----------------
