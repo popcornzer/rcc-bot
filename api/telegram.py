@@ -42,9 +42,11 @@ HELP = """🧾 พิมพ์ข้อความเพื่อบันท�
 🔔 วางข้อความแจ้งเตือนบัตร UOB (ที่ขึ้นต้น "มีการใช้บัตร UOB-xxxx ...") ได้เลย บอทบันทึกให้อัตโนมัติ
 (วางได้หลายข้อความในครั้งเดียว · ต่อท้ายว่า "งวด jan" บังคับงวด · "แบ่ง" แบ่งจ่าย · "tim" เปลี่ยนผู้จ่าย)
 
+✏️ จดผิด? กดปุ่มใต้ข้อความที่บันทึก เปลี่ยนผู้จ่าย บัตร หรืองวดได้เลย
+
 /summary สรุปงวดล่าสุด (หรือ /summary dec ระบุเดือน) พร้อมข้อความแจ้งยอด Tim
 /cards ยอดรวมแยกตามบัตร (หรือ /cards dec ระบุเดือน)
-/last ดู 10 รายการล่าสุด และเลือกลบได้
+/last ดู 10 รายการล่าสุด เลือกแก้หรือลบได้
 /undo ยกเลิกรายการที่เพิ่งบันทึก (กู้คืนได้ในเว็บ ตั้งค่า → ถังขยะ)"""
 
 
@@ -446,26 +448,162 @@ def last_view(cur, note=""):
     if not bills:
         return head + "ยังไม่มีรายการ", {"inline_keyboard": []}
     text = head + f"🕘 {len(bills)} รายการที่บันทึกล่าสุด\n\n" + "\n".join(
-        f"{n}. {bill_text(b)}" for n, b in enumerate(bills, 1)) + "\n\nกดเลขเพื่อลบ"
-    btns = [b for b in (button(f"🗑 {n}", "d", [r["id"] for r in b]) for n, b in enumerate(bills, 1)) if b]
+        f"{n}. {bill_text(b)}" for n, b in enumerate(bills, 1)) + "\n\nกดเลขเพื่อแก้หรือลบ"
+    btns = [b for b in (button(f"✏️ {n}", "d", [r["id"] for r in b]) for n, b in enumerate(bills, 1)) if b]
     return text, {"inline_keyboard": [btns[i:i + 5] for i in range(0, len(btns), 5)]}
 
 
 def last_callback(cur, action, ids):
-    """d = ถามยืนยัน, x = ลบ, l = กลับไปรายการ"""
+    """d = เลือกแก้หรือลบ, x = ลบ, l = กลับไปรายการ"""
     if action == "d":
-        cur.execute("SELECT id, period, date, item, type, name, amount::float AS amount, inst_no, inst_total "
-                    "FROM expenses WHERE id = ANY(%s) ORDER BY id", (ids,))
-        rows = cur.fetchall()
+        rows = load_rows(cur, ids)
         if not rows:
             return last_view(cur, "รายการนั้นถูกลบไปแล้ว")
-        return (f"ลบรายการนี้ไหม?\n\n{bill_text(rows)}\n\nกู้คืนได้ในเว็บ ตั้งค่า → ถังขยะ",
-                {"inline_keyboard": [[button("🗑 ลบ", "x", [r["id"] for r in rows]),
-                                      {"text": "กลับ", "callback_data": "l:"}]]})
+        ids = [r["id"] for r in rows]
+        edit = [edit_row(ids)] if is_bill(rows) else []
+        return (f"แก้หรือลบรายการนี้?\n\n{bill_text(rows)}\n\nลบแล้วกู้คืนได้ในเว็บ ตั้งค่า → ถังขยะ",
+                {"inline_keyboard": edit + [[button("🗑 ลบ", "x", ids), {"text": "กลับ", "callback_data": "l:"}]]})
     if action == "x":
         n = undo_ids(cur, ids)
         return last_view(cur, f"ย้ายไปถังขยะแล้ว ({n} แถว)" if n else "รายการนั้นถูกลบไปแล้ว")
     return last_view(cur)
+
+
+# ---------------- ปุ่มแก้: ผู้จ่าย / บัตร / งวด ----------------
+# callback_data: ep|ec|em:<ids> เปิดเมนู · sp:<คน หรือ +>:<ids> · sc:<id บัตร>:<ids> · sm:<งวด>:<ids> · b:<ids> กลับ
+EDIT_ACTIONS = ("ep", "ec", "em", "sp", "sc", "sm", "b")
+
+
+def blank(v):
+    return (v or "").strip() in ("", "-")
+
+
+def load_rows(cur, ids, lock=False):
+    cur.execute("SELECT id, period, date, item, type, name, amount::float AS amount, description, inst_no, inst_total, "
+                "recurring FROM expenses WHERE id = ANY(%s) ORDER BY id" + (" FOR UPDATE" if lock else ""), (list(ids),))
+    return cur.fetchall()
+
+
+def is_bill(rows):
+    """แถวเหล่านี้เป็นบิลเดียวที่ครบทั้งบิลไหม: แถวเดียว หรือ (แถวยอดบัตร +) แถวรายคนที่รวมกันได้เท่ายอดบัตร"""
+    if len(rows) <= 1:
+        return len(rows) == 1
+    head = not blank(rows[0]["type"]) and blank(rows[0]["name"])
+    shares = rows[1:] if head else rows
+    return (len({(r["item"], r["date"], r["period"]) for r in rows}) == 1
+            and len({r["name"] for r in shares}) == len(shares)
+            and all(blank(r["type"]) and not blank(r["name"]) for r in shares)
+            and (not head or abs(sum(r["amount"] for r in shares) - rows[0]["amount"]) < 0.01))
+
+
+def edit_row(ids):
+    return [b for b in (button("👤 ผู้จ่าย", "ep", ids), button("💳 บัตร", "ec", ids), button("🗓 งวด", "em", ids)) if b]
+
+
+def edit_markup(ids):
+    """ปุ่มแก้ + ปุ่มยกเลิก สำหรับข้อความที่มีบิลเดียว"""
+    return {"inline_keyboard": [r for r in (edit_row(ids), [b for b in (button("↩️ ยกเลิกรายการนี้", "u", ids),) if b]) if r]}
+
+
+def shift_period(p, k):
+    n = int(p[:4]) * 12 + int(p[5:]) - 1 + k
+    return f"{n // 12}-{n % 12 + 1:02d}"
+
+
+def replace_bill(cur, chat_id, rows, card, persons):
+    """สร้างบิลใหม่แทนของเดิมเมื่อจำนวนแถวเปลี่ยน (แถวของบิลต้องมี id ต่อกัน) ของเดิมไปถังขยะ คืน id ใหม่"""
+    r = rows[0]
+    amt = r["amount"] if len(rows) == 1 or not blank(r["type"]) else round(sum(x["amount"] for x in rows), 2)
+    old = [x["id"] for x in rows]
+    undo_ids(cur, old)
+    if len(persons) >= 2:
+        new = ([(card, "", amt)] if card else []) + [("", n, v) for n, v in zip(persons, split_amounts(amt, len(persons)))]
+    else:
+        new = [(card, persons[0], amt)]
+    ids = []
+    for t, n, v in new:
+        cur.execute("INSERT INTO expenses (period,date,item,type,name,amount,description,inst_no,inst_total,recurring) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                    (r["period"], r["date"], r["item"], t, n, v, r["description"], r["inst_no"], r["inst_total"], r["recurring"]))
+        ids.append(cur.fetchone()["id"])
+    key = f"tg_last_{chat_id}"                           # ให้ /undo ยังชี้ไปที่บิลนี้
+    cur.execute("SELECT value FROM settings WHERE key=%s", (key,))
+    s = cur.fetchone()
+    last = json.loads(s["value"]) if s else []
+    if set(last) & set(old):
+        cur.execute("UPDATE settings SET value=%s WHERE key=%s",
+                    (json.dumps(sorted((set(last) - set(old)) | set(ids))), key))
+    return ids
+
+
+def edit_callback(cur, chat_id, action, arg, today, owner, split_people):
+    """คืน (ข้อความ, ปุ่ม, None) หรือ (None, None, ข้อความเตือน) เมื่อแก้ไม่ได้"""
+    val, ids = "", arg
+    if action in ("sp", "sc", "sm"):
+        val, _, ids = arg.rpartition(":")
+    ids = unpack_ids(ids)
+    rows = load_rows(cur, ids, lock=True)                # ล็อกแถวไว้ กันกดซ้ำสองครั้งพร้อมกัน
+    if len(rows) != len(ids) or not is_bill(rows):
+        return None, None, "รายการนี้ถูกแก้หรือลบไปแล้ว ดูล่าสุดได้ที่ /last"
+    r = rows[0]
+    card = "" if blank(r["type"]) else r["type"]
+    persons = [x["name"] for x in rows if not blank(x["name"])]
+    cur.execute("SELECT id, name, bill_day FROM expense_types ORDER BY id")
+    types = [t for t in cur.fetchall() if t["name"]]
+
+    if action in ("ep", "ec", "em"):
+        if action == "ep":
+            q = "ใครจ่าย?"
+            opts = [button(n, f"sp:{n}", ids) for n in NAMES if persons != [n]]
+            if len(split_people) >= 2 and set(persons) != set(split_people):
+                opts.append(button("แบ่ง " + "/".join(split_people), "sp:+", ids))
+        elif action == "ec":
+            q = "ใช้บัตรไหน?"
+            opts = [button(t["name"], f"sc:{t['id']}", ids) for t in types if t["name"] != card]
+        else:
+            q = "ลงงวดไหน?"
+            opts = [button(plabel(p), f"sm:{p}", ids) for p in (shift_period(r["period"], k) for k in (-2, -1, 1, 2))]
+        opts = [b for b in opts if b]
+        grid = [opts[i:i + 2] for i in range(0, len(opts), 2)]
+        return f"{bill_text(rows)}\n\n{q}", {"inline_keyboard": grid + [[button("กลับ", "b", ids)]]}, None
+
+    note = ""
+    if action == "sp":
+        new = list(split_people) if val == "+" else [val]
+        if len(new) < 1 or (val != "+" and val not in NAMES):
+            return None, None, "ไม่รู้จักผู้จ่ายนี้"
+        if new != persons:
+            if len(rows) == 1 and len(new) == 1:
+                cur.execute("UPDATE expenses SET name=%s WHERE id=%s", (new[0], r["id"]))
+            else:
+                ids = replace_bill(cur, chat_id, rows, card, new)
+        note = "✅ เปลี่ยนผู้จ่ายแล้ว"
+    elif action == "sc":
+        t = next((t for t in types if str(t["id"]) == val), None)
+        if not t:
+            return None, None, "ไม่มีบัตรนี้ในแอปแล้ว"
+        note = "✅ เปลี่ยนบัตรแล้ว"
+        if t["name"] != card:
+            if len(rows) > 1 and not card:               # บิลแบ่งที่ไม่มีแถวยอดบัตร ต้องเพิ่มแถวไว้หน้าสุด
+                ids = replace_bill(cur, chat_id, rows, t["name"], persons)
+            else:
+                cur.execute("UPDATE expenses SET type=%s WHERE id=%s", (t["name"], r["id"]))
+            if r["date"]:                                # งวดที่ได้จากวันตัดบัตรเดิม -> คิดใหม่ตามบัตรใหม่ งวดที่เลือกเองคงไว้
+                fallback = get_current_period(cur) or f"{today.year}-{today.month:02d}"
+                old_day = next((x["bill_day"] for x in types if x["name"] == card), None)
+                p = period_for(r["date"], t["bill_day"], fallback)
+                if r["period"] == period_for(r["date"], old_day, fallback) and p != r["period"]:
+                    cur.execute("UPDATE expenses SET period=%s WHERE id = ANY(%s)", (p, ids))
+                    note += f" และย้ายไปงวด {plabel(p)} {'ตามวันตัดบัตร' if t['bill_day'] else 'ตามงวดปัจจุบัน'}"
+    elif action == "sm":
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", val):
+            return None, None, "งวดไม่ถูกต้อง"
+        cur.execute("UPDATE expenses SET period=%s WHERE id = ANY(%s)", (val, ids))
+        note = "✅ เปลี่ยนงวดแล้ว"
+
+    rows = load_rows(cur, ids)
+    bal = balance_text(cur, owner, [rows[0]["period"]])
+    return "\n".join(x for x in (note, bill_text(rows), bal) if x), edit_markup(ids), None
 
 
 # ---------------- แจ้งเตือนบัตร UOB (คัดลอกมาวาง) ----------------
@@ -561,7 +699,7 @@ def parse_uob_notifications(text, cards, bill_days, today, default_person="Pop",
 
 
 def handle_notifications(cur, chat_id, text, cards, bill_days, today, owner, current_period):
-    split_people = [x.strip() for x in os.environ.get("SPLIT_PEOPLE", "Pop,Tim").split(",") if x.strip()]
+    split_people = split_names()
     results = parse_uob_notifications(text, cards, bill_days, today, owner, current_period, split_people)
     lines, all_ids = [], []
     for p, err in results:
@@ -587,6 +725,10 @@ def handle_notifications(cur, chat_id, text, cards, bill_days, today, owner, cur
 # ---------------- ประมวลผล update ----------------
 def allowed_ids():
     return {int(x) for x in re.findall(r"\d+", os.environ.get("TELEGRAM_ALLOWED_IDS", ""))}
+
+
+def split_names():
+    return [x.strip() for x in os.environ.get("SPLIT_PEOPLE", "Pop,Tim").split(",") if x.strip()]
 
 
 def undo_markup(ids):
@@ -634,6 +776,13 @@ def handle_update(upd, cur, today=None):
                     payload["reply_markup"] = markup
                 acts.append(("editMessageText", payload))
             return acts
+        if action in EDIT_ACTIONS and cb.get("message"):
+            chat, mid = cb["message"]["chat"]["id"], cb["message"]["message_id"]
+            text, markup, alert = edit_callback(cur, chat, action, arg, today or datetime.now(TZ).date(), owner, split_names())
+            if alert:                                   # ไม่แตะข้อความเดิม เผื่อเป็นการกดซ้ำหลังแก้สำเร็จ
+                return [("answerCallbackQuery", {"callback_query_id": cb["id"], "text": alert, "show_alert": True})]
+            return [("answerCallbackQuery", {"callback_query_id": cb["id"]}),
+                    ("editMessageText", {"chat_id": chat, "message_id": mid, "text": text, "reply_markup": markup})]
         return [("answerCallbackQuery", {"callback_query_id": cb["id"]})]
 
     msg = upd.get("message")
@@ -693,14 +842,15 @@ def handle_update(upd, cur, today=None):
     if looks_like_uob(text):
         out, ids = handle_notifications(cur, chat_id, text, cards, bill_days, today, owner, get_current_period(cur))
         parts = chunks("🔔 จากแจ้งเตือน UOB\n" + out)
-        return [a for t in parts[:-1] for a in say(t)] + say(parts[-1], undo_markup(ids))
-    split_people = [x.strip() for x in os.environ.get("SPLIT_PEOPLE", "Pop,Tim").split(",") if x.strip()]
+        one = ids and is_bill(load_rows(cur, ids))       # บันทึกบิลเดียว -> มีปุ่มแก้ หลายบิลแก้ทีละบิลที่ /last
+        return [a for t in parts[:-1] for a in say(t)] + say(parts[-1], edit_markup(ids) if one else undo_markup(ids))
+    split_people = split_names()
     p, err = parse_message(text, cards, bill_days, today, owner, split_people, get_current_period(cur))
     if err:
         return say(f"❓ {err}\n\nตัวอย่าง: tops 450 kfc pop\nพิมพ์ /help ดูวิธีใช้ทั้งหมด")
     ids = save_expense(cur, chat_id, p)
     bal = balance_text(cur, owner, [p["period"]])
-    return say(saved_text(p) + (f"\n{bal}" if bal else ""), undo_markup(ids))
+    return say(saved_text(p) + (f"\n{bal}" if bal else ""), edit_markup(ids))
 
 
 # ---------------- Vercel handler ----------------
