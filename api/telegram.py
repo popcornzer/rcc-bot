@@ -79,22 +79,40 @@ def split_amounts(amount, n):
     return [base] * (n - 1) + [round(amount - base * (n - 1), 2)]
 
 
+def _fits(rows, i, room):
+    """แถวรายคนที่ id ต่อกันตั้งแต่ rows[i] รวมกันได้เท่ายอดบัตรที่เหลือพอดีไหม (เผื่อปัดเศษ 1 บาท)"""
+    blank = lambda v: (v or "").strip() in ("", "-")
+    total = 0.0
+    for j in range(i, len(rows)):
+        r = rows[j]
+        if not blank(r["type"]) or blank(r["name"]) or (j > i and r["id"] != rows[j - 1]["id"] + 1):
+            return False
+        total += float(r["amount"])
+        if abs(total - room) <= 1:
+            return True
+        if total > room:
+            return False
+    return False
+
+
 def pair_bills(rows):
     """จับคู่แถวแบ่งรายคนกับแถวยอดบัตรของบิลเดียวกัน -> {id แถวแบ่ง: id แถวยอดบัตร} (สำเนาจาก carry.py ของเว็บ)"""
     blank = lambda v: (v or "").strip() in ("", "-")
     pairs, room, prev, heads, taken = {}, 0.0, None, [], False      # heads = [(key, id)]
-    for r in sorted(rows, key=lambda x: x["id"]):
+    rows = sorted(rows, key=lambda x: x["id"])
+    for i, r in enumerate(rows):
         amt = float(r["amount"])
         card, person = not blank(r["type"]), not blank(r["name"])
         key = (r["item"], str(r["date"]))
-        near = prev is not None and (r["id"] == prev + 1 or key in [k for k, _ in heads])
+        known, follows = key in [k for k, _ in heads], prev is not None and r["id"] == prev + 1
+        near = known or follows
         if card and not person:
             if not (near and heads and not taken):
                 room, heads = 0.0, []
             room, taken, prev = room + amt, False, r["id"]
             heads.append((key, r["id"]))
-        elif person and not card and near and amt <= room + 1:
-            same = [i for k, i in heads if k == key]
+        elif person and not card and amt <= room + 1 and (known or (follows and _fits(rows, i, room))):
+            same = [hid for k, hid in heads if k == key]
             pairs[r["id"]] = (same or [heads[-1][1]])[-1]
             room, taken, prev = room - amt, True, r["id"]
         else:
